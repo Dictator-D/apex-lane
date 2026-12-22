@@ -3,10 +3,12 @@ import { Audio } from './engine/audio'
 import { I18n, resolveLocale } from './engine/i18n'
 import { Input } from './engine/input'
 import { GameLoop } from './engine/loop'
-import { SAVE_KEY, SaveStore, type SaveData } from './engine/save'
+import { SAVE_KEY, SaveStore, type CameraMode, type SaveData } from './engine/save'
 import type { Game } from './game/game'
 import { TouchControls } from './ui/touch'
 import { Ui } from './ui/ui'
+
+const CAMERA_CYCLE: CameraMode[] = ['chase', 'low', 'wide']
 
 async function boot(): Promise<void> {
   const canvas = document.querySelector<HTMLCanvasElement>('#game')!
@@ -26,11 +28,21 @@ async function boot(): Promise<void> {
     }
   }
 
+  const persistBest = (distance: number, bestSpeed: number) => {
+    const patch: Partial<SaveData> = {}
+    if (distance > save.data.bestDistance) patch.bestDistance = distance
+    if (bestSpeed > save.data.bestSpeed) patch.bestSpeed = bestSpeed
+    if (Object.keys(patch).length > 0) save.update(patch)
+  }
+
   const applySettings = (d: SaveData) => {
     input.sensitivity = d.sensitivity
     input.invertY = d.invertY
     audio.setVolumes(d.musicVolume, d.sfxVolume, d.muted)
-    if (game) game.reducedMotion = d.reducedMotion
+    if (game) {
+      game.reducedMotion = d.reducedMotion
+      game.setCameraMode(d.cameraMode)
+    }
   }
 
   const startRun = (tutorial: boolean) => {
@@ -44,6 +56,7 @@ async function boot(): Promise<void> {
 
   const pause = () => {
     if (game?.mode !== 'playing') return
+    persistBest(game.run.distance, game.run.bestSpeed)
     game.pause()
     ui.show('pause')
   }
@@ -61,8 +74,16 @@ async function boot(): Promise<void> {
     resume,
     quit: () => {
       clearResultsTimer()
+      if (game) persistBest(game.run.distance, game.run.bestSpeed)
       game?.toTitle()
       ui.show('title')
+    },
+    cycleCamera: () => {
+      const idx = CAMERA_CYCLE.indexOf(save.data.cameraMode)
+      const next = CAMERA_CYCLE[(idx + 1) % CAMERA_CYCLE.length]
+      save.update({ cameraMode: next })
+      game?.setCameraMode(next)
+      ui.refreshSettings()
     },
     settings: patch => {
       const qualityChanged = patch.quality !== undefined && patch.quality !== save.data.quality
@@ -75,13 +96,13 @@ async function boot(): Promise<void> {
   ui.show('boot')
   applySettings(save.data)
 
-  ui.setBootProgress(0.1)
+  ui.setBootProgress(0.08)
   const [{ Game, AUDIO_URLS }, { Renderer, suggestQuality }] = await Promise.all([
     import('./game/game'),
     import('./engine/renderer'),
     document.fonts.ready,
   ])
-  ui.setBootProgress(0.35)
+  ui.setBootProgress(0.22)
 
   if (firstRun) {
     save.update({ quality: suggestQuality() })
@@ -96,6 +117,7 @@ async function boot(): Promise<void> {
     tutorialDone: () => save.update({ tutorialDone: true }),
     assetStatus: failed => ui.setAssetStatus(failed),
     end: run => {
+      persistBest(run.distance, run.bestSpeed)
       clearResultsTimer()
       resultsTimer = window.setTimeout(() => {
         resultsTimer = undefined
@@ -104,10 +126,10 @@ async function boot(): Promise<void> {
     },
   })
   game.reducedMotion = save.data.reducedMotion
+  game.setCameraMode(save.data.cameraMode)
 
-  // Preload local 3D models behind the boot bar so the title screen renders cleanly immediately.
-  await game.preload(fraction => ui.setBootProgress(0.35 + fraction * 0.65))
-  // Warm up UI tap sound non-blocking; falls back to synth if unavailable.
+  // Preload bike, seated rider, traffic, sunset HDRI, PBR asphalt/concrete, and city GLBs
+  await game.preload(fraction => ui.setBootProgress(0.22 + fraction * 0.78))
   void audio.preloadUiTap(AUDIO_URLS.uiTap)
 
   const g = game
@@ -131,7 +153,12 @@ async function boot(): Promise<void> {
     if (document.hidden) pause()
   })
   window.addEventListener('game:pause', pause)
-  new TouchControls(document.getElementById('ui')!, input, () => g.mode === 'playing')
+  new TouchControls(
+    document.getElementById('ui')!,
+    input,
+    () => g.mode === 'playing',
+    (dx, dy) => g.addOrbit(dx, dy),
+  )
 
   window.setTimeout(() => ui.show('title'), 180)
   ;(window as unknown as { __game: unknown }).__game = { game: g, ui, input, save }

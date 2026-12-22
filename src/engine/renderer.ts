@@ -5,24 +5,32 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
 import type { Quality } from './save'
 
-type Preset = { pixelRatio: number; shadows: boolean; shadowMap: number; bloom: boolean; antialias: boolean }
-export const QUALITY_PRESETS: Record<Quality, Preset> = {
-  low: { pixelRatio: 1, shadows: false, shadowMap: 512, bloom: false, antialias: false },
-  medium: { pixelRatio: 1.5, shadows: true, shadowMap: 1024, bloom: false, antialias: true },
-  high: { pixelRatio: 2, shadows: true, shadowMap: 2048, bloom: true, antialias: true },
+type Preset = {
+  pixelRatio: number
+  shadows: boolean
+  shadowMap: number
+  bloom: boolean
+  bloomStrength: number
+  antialias: boolean
 }
 
-/** Pick a starting quality from device hints; the player can override it in Settings. */
+export const QUALITY_PRESETS: Record<Quality, Preset> = {
+  low: { pixelRatio: 1, shadows: false, shadowMap: 512, bloom: false, bloomStrength: 0, antialias: false },
+  medium: { pixelRatio: 1.5, shadows: true, shadowMap: 1024, bloom: false, bloomStrength: 0, antialias: true },
+  high: { pixelRatio: 1.75, shadows: true, shadowMap: 1024, bloom: false, bloomStrength: 0, antialias: true },
+  ultra: { pixelRatio: 2.25, shadows: true, shadowMap: 2048, bloom: true, bloomStrength: 0.28, antialias: true },
+}
+
+/** Pick a sharp starting quality; players can toggle High / Ultra inside Settings. */
 export function suggestQuality(): Quality {
   const coarse = matchMedia('(pointer: coarse)').matches
   const cores = navigator.hardwareConcurrency ?? 4
-  if (coarse || cores <= 4) return 'medium'
-  return 'high'
+  if (coarse || cores <= 4) return 'high'
+  return 'ultra'
 }
 
 /**
- * Owns the WebGL renderer, the optional post-processing chain and resize handling.
- * Scenes call `render(scene, camera)`; they never touch the composer directly.
+ * Owns the WebGL renderer, ACES filmic tone mapping, optional bloom pass, and resize handling.
  */
 export class Renderer {
   readonly gl: THREE.WebGLRenderer
@@ -42,7 +50,7 @@ export class Renderer {
     })
     this.gl.outputColorSpace = THREE.SRGBColorSpace
     this.gl.toneMapping = THREE.ACESFilmicToneMapping
-    this.gl.toneMappingExposure = 1
+    this.gl.toneMappingExposure = 0.84
     this.gl.shadowMap.type = THREE.PCFSoftShadowMap
     this.applyQuality(quality)
     window.addEventListener('resize', this.handleResize)
@@ -53,6 +61,10 @@ export class Renderer {
 
   get shadowMapSize(): number {
     return this.preset.shadowMap
+  }
+
+  get maxAnisotropy(): number {
+    return Math.min(8, this.gl.capabilities.getMaxAnisotropy() || 4)
   }
 
   applyQuality(quality: Quality): void {
@@ -74,7 +86,7 @@ export class Renderer {
     const size = this.gl.getSize(new THREE.Vector2())
     this.composer = new EffectComposer(this.gl)
     this.composer.addPass(new RenderPass(scene, camera))
-    this.bloom = new UnrealBloomPass(size, 0.35, 0.25, 1.8)
+    this.bloom = new UnrealBloomPass(size.clone().multiplyScalar(0.5), this.preset.bloomStrength, 0.35, 1.15)
     this.composer.addPass(this.bloom)
     this.composer.addPass(new OutputPass())
     this.composer.setSize(size.x, size.y)

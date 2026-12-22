@@ -3,16 +3,18 @@ import { Assets, assetUrl } from '../engine/assets'
 import type { Audio } from '../engine/audio'
 import type { Input } from '../engine/input'
 import type { Renderer } from '../engine/renderer'
-import type { Quality } from '../engine/save'
+import type { CameraMode, Quality } from '../engine/save'
 import { effectiveFov } from './camera'
-import { CONFIG } from './config'
+import { CAMERA_MODES, CONFIG } from './config'
 import { awardNearMiss, createRun, damage as applyDamage, tick, type RunState } from './rules'
 import { buildFallbackMotorcycle, buildFallbackVehicle, LANES, World } from './world'
 
 export const MODEL_URLS = {
   motorcycle: assetUrl('assets/models/player-motorcycle.glb'),
+  rider: assetUrl('assets/models/rider.glb'),
   sedan: assetUrl('assets/models/traffic-sedan.glb'),
   truck: assetUrl('assets/models/traffic-truck.glb'),
+  suv: assetUrl('assets/models/traffic-suv.glb'),
 } as const
 
 export const AUDIO_URLS = {
@@ -36,7 +38,7 @@ export type GameHooks = {
   assetStatus?(failed: string[]): void
 }
 
-type VehicleKind = 'sedan' | 'truck'
+type VehicleKind = 'sedan' | 'truck' | 'suv'
 type Traffic = {
   model: THREE.Object3D
   kind: VehicleKind
@@ -50,17 +52,22 @@ type Traffic = {
   passed: boolean
 }
 
-const VEHICLE_SPECS: Record<VehicleKind, { length: number; height: number; hitZ: number; hitX: number }> = {
-  sedan: { length: 4.5, height: 1.55, hitZ: 2.25, hitX: 1.48 },
-  truck: { length: 6.3, height: 2.7, hitZ: 3.05, hitX: 1.68 },
+const VEHICLE_SPECS: Record<VehicleKind, { length: number; height: number; hitZ: number; hitX: number; rotateY: number }> = {
+  sedan: { length: 4.5, height: 1.52, hitZ: 2.25, hitX: 1.48, rotateY: Math.PI / 2 },
+  truck: { length: 6.4, height: 2.75, hitZ: 3.1, hitX: 1.68, rotateY: Math.PI / 2 },
+  // traffic-suv.glb nose points toward +Z, so rotate 180 deg so taillights face player (-Z travel).
+  suv: { length: 4.75, height: 1.78, hitZ: 2.38, hitX: 1.56, rotateY: Math.PI },
 }
 
-/** Endless highway motorcycle racer. */
+type CameraDebugOverride = { pos: [number, number, number]; target: [number, number, number]; fov?: number }
+
+/** Endless urban expressway motorcycle racer. */
 export class Game {
   mode: Mode = 'attract'
   run: RunState
   reducedMotion = false
-  readonly camera = new THREE.PerspectiveCamera(CONFIG.camera.fov, 1, 0.1, 1000)
+  cameraMode: CameraMode = 'chase'
+  readonly camera = new THREE.PerspectiveCamera(CAMERA_MODES.chase.fov, 1, 0.1, 900)
   private readonly world: World
   private readonly assets = new Assets()
   private readonly traffic: Traffic[] = []
@@ -69,16 +76,24 @@ export class Game {
   private highwayLoop?: AudioBufferSourceNode
   private audioLoopToken = 0
   private time = 0
+  private lobbyAngle = 0.62
   private speed = CONFIG.bike.startSpeed
   private lateralVelocity = 0
   private x = 0
   private steer = 0
+  private braking = false
   private crashTimer = 0
   private offroadTime = 0
   private spawnTimer = 0.7
   private randomState = 24051991
   private tutorialTimer = 0
   private cameraShake = 0
+  private camSway = 0
+  private camSwayVel = 0
+  private orbitYaw = 0
+  private orbitPitch = 0
+  private orbitIdle = 99
+  private cameraOverride: CameraDebugOverride | null = null
   private readonly cameraTarget = new THREE.Vector3()
   private readonly hooks: GameHooks
 
@@ -89,20 +104,23 @@ export class Game {
     hooks: GameHooks,
   ) {
     this.hooks = hooks
-    this.world = new World()
+    this.world = new World(renderer.maxAnisotropy)
     this.world.setShadowMapSize(renderer.shadowMapSize)
     this.run = createRun()
-    this.camera.position.set(0, 2.8, 9.4)
-    this.camera.lookAt(0, 1.1, -15)
+    this.world.motorcycle.position.set(0, 0, 0.7)
+    this.world.motorcycle.rotation.y = Math.PI / 2
+    this.world.setLobbyLighting(true)
   }
 
-  /** Preload local GLB vehicle models with graceful fallbacks if any file is missing. */
+  /** Preload vehicle GLBs, seated IK rider GLB, Sunset HDRI, PBR road textures, and city architecture. */
   async preload(onProgress?: (fraction: number) => void): Promise<string[]> {
     const failed: string[] = []
-    let done = 0
-    const bump = () => onProgress?.(++done / 3)
+    let vehDone = 0
+    let envFraction = 0
+    const report = () => onProgress?.(0.35 * (vehDone / 5) + 0.65 * envFraction)
 
-    const loadMotorcycle = this.assets.gltf(MODEL_URLS.motorcycle)
+    const loadMotorcycle = this.assets
+      .gltf(MODEL_URLS.motorcycle)
       .then(gltf => {
         const model = gltf.scene.clone(true)
         const box = new THREE.Box3().setFromObject(model)
@@ -110,44 +128,116 @@ export class Game {
         const center = box.getCenter(new THREE.Vector3())
         const scale = 2.3 / Math.max(0.01, size.x, size.z)
         model.scale.setScalar(scale)
-        model.position.set(-center.x * scale, -center.y * scale + 0.68, -center.z * scale)
+        // Place tires flush on y = 0 in local bike space (+X forward).
+        model.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale)
         model.traverse(obj => {
-          if ((obj as THREE.Mesh).isMesh) {
-            obj.castShadow = true
-            obj.receiveShadow = true
+          const mesh = obj as THREE.Mesh
+          if (!mesh.isMesh) return
+          mesh.castShadow = true
+          mesh.receiveShadow = true
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+          for (const mat of mats) {
+            const std = mat as THREE.MeshStandardMaterial
+            if (std && 'envMapIntensity' in std) std.envMapIntensity = 1.65
           }
         })
-        this.world.motorcycle.rotation.y = Math.PI / 2
         this.world.motorcycle.add(model)
       })
       .catch(error => {
         failed.push('player-motorcycle.glb')
         console.warn('Could not load player motorcycle model; using fallback geometry.', error)
-        this.world.motorcycle.rotation.y = 0
         this.world.motorcycle.add(buildFallbackMotorcycle())
       })
-      .finally(bump)
+      .finally(() => {
+        vehDone += 1
+        report()
+      })
+
+    const loadRider = this.assets
+      .gltf(MODEL_URLS.rider)
+      .then(gltf => {
+        const rider = gltf.scene.clone(true)
+        rider.name = 'seated-rider'
+        rider.traverse(obj => {
+          const mesh = obj as THREE.Mesh
+          if (!mesh.isMesh) return
+          mesh.castShadow = true
+          mesh.receiveShadow = true
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+          for (const mat of mats) {
+            const std = mat as THREE.MeshStandardMaterial
+            if (std && 'envMapIntensity' in std) std.envMapIntensity = 1.35
+            if (std && 'roughness' in std && std.roughness > 0.72) std.roughness = 0.62
+          }
+        })
+        // rider.glb is already authored directly in bike-local meters (+X forward, tires y = 0).
+        this.world.motorcycle.add(rider)
+      })
+      .catch(error => {
+        failed.push('rider.glb')
+        console.warn('Could not load seated rider model.', error)
+      })
+      .finally(() => {
+        vehDone += 1
+        report()
+      })
 
     const loadTraffic = (kind: VehicleKind, url: string) =>
-      this.assets.gltf(url)
+      this.assets
+        .gltf(url)
         .then(gltf => {
           const spec = VEHICLE_SPECS[kind]
-          this.world.trafficTemplates.set(kind, fitTraffic(gltf.scene, spec.length, spec.height))
+          this.world.trafficTemplates.set(kind, fitTraffic(gltf.scene, spec.length, spec.height, spec.rotateY))
         })
         .catch(error => {
-          failed.push(kind === 'sedan' ? 'traffic-sedan.glb' : 'traffic-truck.glb')
+          failed.push(`traffic-${kind}.glb`)
           console.warn(`Could not load ${kind} model; using fallback geometry.`, error)
           this.world.trafficTemplates.set(kind, buildFallbackVehicle(kind))
         })
-        .finally(bump)
+        .finally(() => {
+          vehDone += 1
+          report()
+        })
+
+    const envTask = this.world
+      .loadEnvironment(this.renderer.gl, this.assets, f => {
+        envFraction = f
+        report()
+      })
+      .then(envFailed => {
+        failed.push(...envFailed)
+      })
 
     await Promise.all([
       loadMotorcycle,
+      loadRider,
       loadTraffic('sedan', MODEL_URLS.sedan),
       loadTraffic('truck', MODEL_URLS.truck),
+      loadTraffic('suv', MODEL_URLS.suv),
+      envTask,
     ])
     this.hooks.assetStatus?.(failed)
     return failed
+  }
+
+  /** Interactive touch/mouse drag orbit around the motorcycle. */
+  addOrbit(dx: number, dy: number): void {
+    const sens = 0.0068
+    this.orbitYaw = THREE.MathUtils.clamp(this.orbitYaw - dx * sens, -Math.PI, Math.PI)
+    this.orbitPitch = THREE.MathUtils.clamp(this.orbitPitch + dy * sens * 0.75, -0.22, 0.72)
+    this.orbitIdle = 0
+  }
+
+  setCameraMode(mode: CameraMode): void {
+    this.cameraMode = mode
+    this.orbitYaw = 0
+    this.orbitPitch = 0
+    this.orbitIdle = 99
+  }
+
+  /** Debug hook for automated multi-angle visual inspection. */
+  setCameraOverride(override: CameraDebugOverride | null): void {
+    this.cameraOverride = override
   }
 
   start(tutorial: boolean): void {
@@ -158,19 +248,42 @@ export class Game {
     this.lateralVelocity = 0
     this.x = 0
     this.steer = 0
+    this.braking = false
     this.crashTimer = 0
     this.offroadTime = 0
-    this.spawnTimer = 0.6
+    this.spawnTimer = 0.55
     this.cameraShake = 0
-    this.tutorialTimer = tutorial ? 5.2 : 0
-    this.world.motorcycle.position.set(0, 0.08, 0.7)
-    this.world.motorcycle.rotation.z = 0
+    this.camSway = 0
+    this.camSwayVel = 0
+    this.orbitYaw = 0
+    this.orbitPitch = 0
+    this.orbitIdle = 99
+    this.tutorialTimer = tutorial ? 4.8 : 0
+    this.world.motorcycle.position.set(0, 0, 0.7)
+    this.world.motorcycle.rotation.set(0, Math.PI / 2, 0)
     this.world.motorcycle.visible = true
+    this.world.setLobbyLighting(false)
     this.mode = 'playing'
     this.input.endFrame()
     this.input.takeLook()
     this.hooks.hint(tutorial ? 'move' : null)
+    this.seedOpeningTraffic()
     void this.beginAudioLoops()
+  }
+
+  private seedOpeningTraffic(): void {
+    const specs: Array<{ kind: VehicleKind; lane: number; z: number; speed: number }> = [
+      { kind: 'suv', lane: 0, z: -42, speed: 84 },
+      { kind: 'sedan', lane: 3, z: -64, speed: 76 },
+    ]
+    for (const s of specs) {
+      const tpl = this.world.trafficTemplates.get(s.kind)
+      if (!tpl) continue
+      const model = tpl.clone(true)
+      model.position.set(LANES[s.lane], 0, s.z)
+      this.world.scene.add(model)
+      this.traffic.push({ model, kind: s.kind, x: LANES[s.lane], z: s.z, lane: s.lane, speed: s.speed, phase: 0, weave: 0, scored: false, passed: false })
+    }
   }
 
   pause(): void {
@@ -193,9 +306,15 @@ export class Game {
     this.clearTraffic()
     this.x = 0
     this.steer = 0
-    this.world.motorcycle.position.set(0, 0.08, 0.7)
-    this.world.motorcycle.rotation.z = 0
+    this.braking = false
+    this.orbitYaw = 0
+    this.orbitPitch = 0
+    this.orbitIdle = 99
+    this.world.motorcycle.position.set(0, 0, 0.7)
+    this.world.motorcycle.rotation.set(0, Math.PI / 2, 0)
     this.world.motorcycle.visible = true
+    this.world.setBrakeLight(false)
+    this.world.setLobbyLighting(true)
     this.hooks.hint(null)
   }
 
@@ -206,7 +325,7 @@ export class Game {
 
   step(dt: number): void {
     if (this.mode === 'attract') {
-      this.world.updateRoad(dt, 62)
+      // Idling motorcycle under streetlight — subtle engine shimmer, city holds steady behind hero bike.
       return
     }
     if (this.mode !== 'playing') return
@@ -217,9 +336,16 @@ export class Game {
     const right = this.input.move.x > 0 || this.input.held('steerRight')
     const steerIntent = Number(right) - Number(left)
 
+    this.braking = braking
+    this.world.setBrakeLight(braking)
+
     const { acceleration, brakeRate, coastDecel, cruiseSpeed, minSpeed, maxSpeed } = CONFIG.bike
     if (braking) {
+      const prevSpeed = this.speed
       this.speed = Math.max(minSpeed, this.speed - brakeRate * dt)
+      if (prevSpeed > 130 && !this.reducedMotion) {
+        this.cameraShake = Math.max(this.cameraShake, 0.14)
+      }
     } else if (throttle > 0) {
       this.speed = Math.min(maxSpeed, this.speed + acceleration * Math.max(0.5, throttle) * dt)
     } else if (this.speed > cruiseSpeed) {
@@ -229,10 +355,10 @@ export class Game {
     }
 
     const steerScale = THREE.MathUtils.clamp(this.input.sensitivity, 0.45, 2.2)
-    const targetLateral = steerIntent * Math.min(10.5, (3.4 + this.speed * 0.036) * steerScale)
-    this.lateralVelocity += (targetLateral - this.lateralVelocity) * Math.min(1, dt * 6)
+    const targetLateral = steerIntent * Math.min(10.8, (3.6 + this.speed * 0.036) * steerScale)
+    this.lateralVelocity += (targetLateral - this.lateralVelocity) * Math.min(1, dt * 6.4)
     this.x = THREE.MathUtils.clamp(this.x + this.lateralVelocity * dt, -CONFIG.bike.maxRoadX, CONFIG.bike.maxRoadX)
-    this.steer += (steerIntent - this.steer) * Math.min(1, dt * 7.5)
+    this.steer += (steerIntent - this.steer) * Math.min(1, dt * 8)
 
     this.run = tick(this.run, dt)
     const motion = this.speed / 3.6
@@ -266,41 +392,116 @@ export class Game {
   }
 
   render(_alpha: number, frameSeconds: number): void {
-    const k = this.reducedMotion ? 1 : 1 - Math.exp(-frameSeconds * 12)
-    this.world.motorcycle.position.x += (this.x - this.world.motorcycle.position.x) * k
-    const targetRoll = -this.steer * (this.reducedMotion ? 0.12 : 0.28)
-    this.world.motorcycle.rotation.z += (targetRoll - this.world.motorcycle.rotation.z) * k
+    this.time += frameSeconds
+    const k = this.reducedMotion ? 1 : 1 - Math.exp(-frameSeconds * 13)
+    const bike = this.world.motorcycle
+    bike.position.x += (this.x - bike.position.x) * k
+
+    // Bike roll around local forward axis (+X when bike.rotation.y = Math.PI/2, so roll around X!).
+    // Wait: let's confirm! bike.rotation.order defaults to 'XYZ'; with rotation.y = Math.PI/2, local +X points to world -Z,
+    // so leaning LEFT/RIGHT tilts the bike around world Z (which corresponds to local Z in YXZ order!).
+    bike.rotation.order = 'YXZ'
+    const targetRoll = -this.steer * (this.reducedMotion ? 0.14 : 0.34)
+    // With rotation.y = Math.PI/2, local +X is forward -> roll is rotation.x!
+    bike.rotation.y = Math.PI / 2
+    bike.rotation.z = 0
+    bike.rotation.x += (targetRoll - bike.rotation.x) * k
+
     if (this.mode === 'ended') {
       this.crashTimer += frameSeconds
-      this.world.motorcycle.rotation.z += Math.sin(this.crashTimer * 15) * 0.002
+      bike.rotation.x += Math.sin(this.crashTimer * 15) * 0.0025
     }
-    const vib = this.mode === 'playing' && !this.reducedMotion ? Math.sin(this.time * 13) * Math.min(0.035, this.speed / 9000) : 0
-    this.world.motorcycle.position.y = 0.08 + vib
-    this.world.motorcycle.visible = this.mode !== 'playing' || this.run.invulnerable <= 0 || Math.floor(this.time * 16) % 2 === 0
+
+    // Subtle idle rumble in Lobby, crisp road micro-vibration during gameplay
+    const vib = this.reducedMotion
+      ? 0
+      : this.mode === 'attract'
+        ? Math.sin(this.time * 28) * 0.003
+        : this.mode === 'playing'
+          ? Math.sin(this.time * 18) * Math.min(0.018, this.speed / 14000)
+          : 0
+    bike.position.y = Math.max(0, vib)
+    bike.visible = this.mode !== 'playing' || this.run.invulnerable <= 0 || Math.floor(this.time * 16) % 2 === 0
 
     const w = this.renderer.canvas.clientWidth || window.innerWidth
     const h = this.renderer.canvas.clientHeight || window.innerHeight
     if (w > 0 && h > 0) this.camera.aspect = w / h
-    const baseFov = effectiveFov(CONFIG.camera.fov, this.camera.aspect)
-    const speedFov = this.mode === 'attract' || this.reducedMotion ? 0 : Math.min(8, this.speed * 0.025)
-    this.camera.fov = baseFov + speedFov
+
+    if (this.cameraOverride) {
+      this.camera.fov = this.cameraOverride.fov ?? 44
+      this.camera.updateProjectionMatrix()
+      this.camera.position.set(...this.cameraOverride.pos)
+      this.camera.lookAt(...this.cameraOverride.target)
+      this.world.scene.updateMatrixWorld()
+      this.renderer.render(this.world.scene, this.camera)
+      return
+    }
+
+    if (this.mode === 'attract') {
+      // Cinematic 360-degree golden-hour orbit around the idling motorcycle + seated rider
+      this.lobbyAngle += frameSeconds * (this.reducedMotion ? 0.06 : 0.24)
+      const radius = 3.85
+      const elev = 1.56 + Math.sin(this.lobbyAngle * 0.8) * 0.14
+      const bx = bike.position.x
+      const bz = bike.position.z
+      this.camera.fov = effectiveFov(46, this.camera.aspect)
+      this.camera.updateProjectionMatrix()
+      this.camera.position.set(
+        bx + Math.sin(this.lobbyAngle) * radius,
+        elev,
+        bz + Math.cos(this.lobbyAngle) * radius,
+      )
+      this.camera.lookAt(bx, 0.92, bz - 0.15)
+      this.world.scene.updateMatrixWorld()
+      this.renderer.render(this.world.scene, this.camera)
+      return
+    }
+
+    // Smooth return of interactive drag-orbit after 1.8s of inactivity
+    this.orbitIdle += frameSeconds
+    if (this.orbitIdle > CONFIG.camera.orbitReturnDelay) {
+      const spring = 1 - Math.exp(-frameSeconds * 4.2)
+      this.orbitYaw *= 1 - spring
+      this.orbitPitch *= 1 - spring
+      if (Math.abs(this.orbitYaw) < 0.002) this.orbitYaw = 0
+      if (Math.abs(this.orbitPitch) < 0.002) this.orbitPitch = 0
+    }
+
+    // Spring-damped lateral sway while lane-splitting
+    const swayTarget = this.steer * (this.reducedMotion ? 0.08 : 0.32)
+    this.camSwayVel += ((swayTarget - this.camSway) * 28 - this.camSwayVel * 7.2) * frameSeconds
+    this.camSway += this.camSwayVel * frameSeconds
+
+    const preset = CAMERA_MODES[this.cameraMode]
+    const baseFov = effectiveFov(preset.fov, this.camera.aspect)
+    const speedNorm = Math.max(0, (this.speed - 90) / 155)
+    const fovWarp = this.reducedMotion ? 0 : speedNorm * 11 + (this.speed >= 200 ? ((this.speed - 200) / 45) * 4.5 : 0)
+    const brakePull = this.braking && !this.reducedMotion ? -0.35 : 0
+    this.camera.fov = baseFov + fovWarp
     this.camera.updateProjectionMatrix()
 
-    this.time += frameSeconds
-    const cameraX = this.mode === 'attract' ? Math.sin(this.time * 0.22) * 0.85 : this.world.motorcycle.position.x * 0.62
-    const shakeAmount = this.reducedMotion ? 0 : this.cameraShake * this.cameraShake * 0.25
-    const sx = shakeAmount > 0 ? (Math.random() - 0.5) * shakeAmount : 0
-    const sy = shakeAmount > 0 ? (Math.random() - 0.5) * shakeAmount : 0
-    this.cameraShake = Math.max(0, this.cameraShake - frameSeconds * 2.8)
+    const shakeMag = this.reducedMotion ? 0 : this.cameraShake * this.cameraShake * 0.24
+    const sx = shakeMag > 0 ? (Math.random() - 0.5) * shakeMag : 0
+    const sy = shakeMag > 0 ? (Math.random() - 0.5) * shakeMag : 0
+    this.cameraShake = Math.max(0, this.cameraShake - frameSeconds * 3.1)
 
-    this.camera.position.set(
-      cameraX + sx,
-      CONFIG.camera.height + Math.min(0.25, this.speed / 500) + sy,
-      8.9 + Math.min(1.6, CONFIG.camera.distance * 0.1),
-    )
-    this.camera.rotation.z += ((-this.steer * (this.reducedMotion ? 0.01 : 0.035)) - this.camera.rotation.z) * Math.min(1, frameSeconds * 3)
-    this.cameraTarget.set(this.world.motorcycle.position.x * 0.32, 1.15, -18)
+    const dist = Math.max(2.6, preset.distance + brakePull)
+    const pitch = THREE.MathUtils.clamp(preset.height / dist * 0.42 + this.orbitPitch, 0.08, 0.92)
+    const horizDist = dist * Math.cos(pitch)
+    const camX = bike.position.x + Math.sin(this.orbitYaw) * horizDist - this.camSway
+    const camZ = bike.position.z + Math.cos(this.orbitYaw) * horizDist
+    const camY = Math.max(0.75, 0.72 + dist * Math.sin(pitch) + (this.speed > 190 ? 0.06 : 0))
+
+    this.camera.position.set(camX + sx, camY + sy, camZ)
+    const lookZ = Math.abs(this.orbitYaw) > 0.25 ? bike.position.z : bike.position.z + preset.lookAheadZ * Math.cos(Math.min(Math.PI / 2, Math.abs(this.orbitYaw)))
+    const lookX = bike.position.x + this.camSway * 0.15
+    this.cameraTarget.set(lookX, preset.targetY, lookZ)
     this.camera.lookAt(this.cameraTarget)
+    // Gentle horizon roll while carving lanes when not orbiting freely
+    if (Math.abs(this.orbitYaw) < 0.08 && !this.reducedMotion) {
+      this.camera.rotateZ(-this.steer * 0.042)
+    }
+
     this.world.scene.updateMatrixWorld()
     this.renderer.render(this.world.scene, this.camera)
   }
@@ -309,19 +510,19 @@ export class Game {
     if (this.mode !== 'playing') return
     const available: VehicleKind[] = []
     if (this.world.trafficTemplates.has('sedan')) available.push('sedan')
+    if (this.world.trafficTemplates.has('suv')) available.push('suv')
     if (this.world.trafficTemplates.has('truck')) available.push('truck')
     if (!available.length) return
 
     const lane = Math.floor(this.random() * LANES.length)
     const z = CONFIG.traffic.spawnZMin - this.random() * CONFIG.traffic.spawnZSpread
-    // Prevent spawning directly overlapping an existing car in the same lane.
-    if (this.traffic.some(car => car.lane === lane && Math.abs(car.z - z) < 18)) return
+    if (this.traffic.some(car => car.lane === lane && Math.abs(car.z - z) < 20)) return
 
     const kind = available[Math.floor(this.random() * available.length)]
     const model = this.world.trafficTemplates.get(kind)!.clone(true)
     const carSpeed = CONFIG.traffic.speedMin + this.random() * CONFIG.traffic.speedSpread
     const phase = this.random() * Math.PI * 2
-    const weave = this.random() < 0.45 ? 0.16 + this.random() * 0.34 : 0
+    const weave = this.random() < 0.42 ? 0.14 + this.random() * 0.3 : 0
     const traffic: Traffic = {
       model,
       kind,
@@ -346,17 +547,17 @@ export class Game {
       const spec = VEHICLE_SPECS[car.kind]
       const oldZ = car.z
       car.z += ((this.speed - car.speed) / 3.6) * dt
-      const wave = Math.sin(this.run.elapsed * 0.75 + car.phase) * car.weave
+      const wave = Math.sin(this.run.elapsed * 0.72 + car.phase) * car.weave
       car.x = LANES[car.lane] + wave
       car.model.position.set(car.x, 0, car.z)
-      car.model.rotation.y = Math.PI / 2 + wave * 0.08
+      car.model.rotation.y = wave * 0.06
 
       const lateralGap = Math.abs(car.x - relativeX)
-      if (Math.abs(car.z) < spec.hitZ && lateralGap < spec.hitX) {
+      if (Math.abs(car.z - 0.7) < spec.hitZ && lateralGap < spec.hitX) {
         this.damage('traffic')
         car.scored = true
         car.passed = true
-      } else if (!car.scored && oldZ < 3.8 && car.z >= 3.8) {
+      } else if (!car.scored && oldZ < 3.6 && car.z >= 3.6) {
         car.scored = true
         if (lateralGap <= CONFIG.traffic.nearMissMaxGap) {
           this.nearMiss(car)
@@ -377,9 +578,10 @@ export class Game {
   private nearMiss(car: Traffic): void {
     const result = awardNearMiss(this.run)
     this.run = result.state
-    const point = new THREE.Vector3(car.x, 1.5, 1.2)
+    if (!this.reducedMotion) this.cameraShake = Math.max(this.cameraShake, 0.34)
+    const point = new THREE.Vector3(car.x, 1.65, 1.0)
     this.hooks.popup(`NEAR MISS +${result.points} ×${this.run.multiplier}`, this.project(point), 'score')
-    this.audioAsset('near', AUDIO_URLS.nearMiss, 0.78, 1.05)
+    this.audioAsset('near', AUDIO_URLS.nearMiss, 0.78, 1.06)
   }
 
   private damage(source: 'traffic' | 'rail'): void {
@@ -388,11 +590,11 @@ export class Game {
     const res = applyDamage(this.run, invuln)
     if (!res.hurt) return
     this.run = res.state
-    this.speed = Math.max(CONFIG.bike.minSpeed, this.speed - (source === 'rail' ? 40 : 54))
-    this.lateralVelocity *= -0.32
-    this.cameraShake = source === 'rail' ? 0.55 : 0.9
+    this.speed = Math.max(CONFIG.bike.minSpeed, this.speed - (source === 'rail' ? 42 : 58))
+    this.lateralVelocity *= -0.34
+    this.cameraShake = source === 'rail' ? 0.6 : 1.0
     this.hooks.hurt()
-    this.hooks.popup(source === 'rail' ? 'RAIL STRIKE' : 'IMPACT', this.project(new THREE.Vector3(this.x, 1, 0)), 'hurt')
+    this.hooks.popup(source === 'rail' ? 'RAIL STRIKE' : 'IMPACT', this.project(new THREE.Vector3(this.x, 1.15, 0.4)), 'hurt')
     this.audio.play('hurt')
     this.audioAsset('impact', AUDIO_URLS.impact, 0.9)
     if (this.run.phase === 'lost') {
@@ -417,8 +619,8 @@ export class Game {
       ])
       if (token !== this.audioLoopToken || this.mode !== 'playing') return
       this.stopAudioLoopNodes()
-      this.engineLoop = this.audio.playBuffer(engine, 'sfx', true, 0.32)
-      this.highwayLoop = this.audio.playBuffer(highway, 'music', true, 0.5)
+      this.engineLoop = this.audio.playBuffer(engine, 'sfx', true, 0.34)
+      this.highwayLoop = this.audio.playBuffer(highway, 'music', true, 0.48)
       this.updateEnginePitch()
     } catch (error) {
       console.warn('Racing ambience audio could not be loaded; continuing without loop audio.', error)
@@ -441,7 +643,7 @@ export class Game {
   private updateEnginePitch(): void {
     if (this.engineLoop && this.audio.ctx.state === 'running') {
       this.engineLoop.playbackRate.setTargetAtTime(
-        0.72 + Math.max(0, this.speed) / 185,
+        0.72 + Math.max(0, this.speed) / 180,
         this.audio.ctx.currentTime,
         0.11,
       )
@@ -488,23 +690,38 @@ export class Game {
   }
 }
 
-function fitTraffic(source: THREE.Object3D, length: number, height: number): THREE.Object3D {
+function fitTraffic(source: THREE.Object3D, length: number, height: number, rotateY: number): THREE.Object3D {
   const model = source.clone(true)
+  model.rotation.y = rotateY
   model.updateMatrixWorld(true)
   const box = new THREE.Box3().setFromObject(model)
   const size = box.getSize(new THREE.Vector3())
   const center = box.getCenter(new THREE.Vector3())
-  const scale = length / Math.max(0.01, size.x, size.z)
+  const scale = length / Math.max(0.01, size.z)
   model.scale.setScalar(scale)
-  model.position.set(-center.x * scale, -center.y * scale + height * 0.5, -center.z * scale)
+  model.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale)
   model.traverse(obj => {
-    if ((obj as THREE.Mesh).isMesh) {
-      obj.castShadow = true
-      obj.receiveShadow = true
+    const mesh = obj as THREE.Mesh
+    if (!mesh.isMesh) return
+    mesh.castShadow = true
+    mesh.receiveShadow = true
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+    for (const mat of mats) {
+      const std = mat as THREE.MeshStandardMaterial
+      if (std && 'envMapIntensity' in std) std.envMapIntensity = 1.45
     }
   })
   const wrapper = new THREE.Group()
-  wrapper.rotation.y = Math.PI / 2
   wrapper.add(model)
+
+  // Subtle glowing red taillights on rear face (+Z in world because traffic drives away toward -Z!)
+  const tailY = height * 0.48
+  const tailGeo = new THREE.BoxGeometry(0.32, 0.11, 0.06)
+  const tailMat = new THREE.MeshBasicMaterial({ color: '#ff2b3a' })
+  for (const tx of [-0.62, 0.62]) {
+    const lamp = new THREE.Mesh(tailGeo, tailMat)
+    lamp.position.set(tx, tailY, length * 0.49)
+    wrapper.add(lamp)
+  }
   return wrapper
 }

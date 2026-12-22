@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js'
 
 /**
  * Resolve a file located under `public/` against Vite's configured `BASE_URL`
@@ -13,11 +14,12 @@ export function assetUrl(relativePath: string): string {
 }
 
 /**
- * Cached GLTF/texture loader with a shared progress stream for the boot screen.
+ * Cached GLTF, HDRI, and PBR texture loader with a shared progress stream.
  */
 export class Assets {
   private readonly manager = new THREE.LoadingManager()
   private readonly gltfLoader = new GLTFLoader(this.manager)
+  private readonly hdrLoader = new HDRLoader(this.manager)
   private readonly textureLoader = new THREE.TextureLoader(this.manager)
   private readonly cache = new Map<string, Promise<unknown>>()
   private listeners = new Set<(progress: number) => void>()
@@ -35,18 +37,26 @@ export class Assets {
   }
 
   gltf(url: string): Promise<GLTF> {
-    return this.memo(url, () => this.gltfLoader.loadAsync(url))
+    return this.memo(`gltf:${url}`, () => this.gltfLoader.loadAsync(url))
   }
 
-  /** Color textures are tagged sRGB; pass `color: false` for normal/roughness maps. */
-  texture(url: string, { color = true, repeat }: { color?: boolean; repeat?: number } = {}): Promise<THREE.Texture> {
-    return this.memo(`${url}#${color}#${repeat ?? 1}`, async () => {
+  hdr(url: string): Promise<THREE.DataTexture> {
+    return this.memo(`hdr:${url}`, () => this.hdrLoader.loadAsync(url))
+  }
+
+  /** Color textures are tagged sRGB; pass `color: false` for normal/roughness/AO maps. */
+  texture(
+    url: string,
+    { color = true, repeatX, repeatY, anisotropy = 4 }: { color?: boolean; repeatX?: number; repeatY?: number; anisotropy?: number } = {},
+  ): Promise<THREE.Texture> {
+    return this.memo(`tex:${url}#${color}#${repeatX ?? 1}#${repeatY ?? 1}#${anisotropy}`, async () => {
       const tex = await this.textureLoader.loadAsync(url)
       if (color) tex.colorSpace = THREE.SRGBColorSpace
-      if (repeat) {
+      if (repeatX || repeatY) {
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping
-        tex.repeat.set(repeat, repeat)
+        tex.repeat.set(repeatX ?? 1, repeatY ?? 1)
       }
+      tex.anisotropy = anisotropy
       return tex
     })
   }

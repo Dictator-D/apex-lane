@@ -10,13 +10,22 @@ describe('save', () => {
   })
 
   it('clamps and validates fields', () => {
-    const s = parseSave(JSON.stringify({ version: 1, musicVolume: 5, sfxVolume: -1, locale: 'fr', quality: 'ultra', sensitivity: 9, playerName: '  a very long player name here ' }))
+    const s = parseSave(JSON.stringify({
+      version: 1, musicVolume: 5, sfxVolume: -1, locale: 'fr', quality: 'extreme',
+      cameraMode: 'topdown', sensitivity: 9, bestDistance: -5, bestSpeed: 214,
+      playerName: '  a very long player name here ',
+    }))
     expect(s.musicVolume).toBe(1)
     expect(s.sfxVolume).toBe(0)
     expect(s.locale).toBe('')
     expect(s.quality).toBe('high')
+    expect(s.cameraMode).toBe('chase')
     expect(s.sensitivity).toBe(1)
+    expect(s.bestDistance).toBe(0)
+    expect(s.bestSpeed).toBe(214)
     expect(s.playerName).toBe('a very long play')
+    expect(parseSave(JSON.stringify({ version: 1, quality: 'ultra', cameraMode: 'low' })).quality).toBe('ultra')
+    expect(parseSave(JSON.stringify({ version: 1, quality: 'ultra', cameraMode: 'low' })).cameraMode).toBe('low')
   })
 
   it('keeps a bounded, ordered leaderboard', () => {

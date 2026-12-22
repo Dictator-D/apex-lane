@@ -1,9 +1,9 @@
 /**
- * Versioned local save. Everything the player keeps between sessions lives in one JSON record so
- * it is easy to migrate. Corrupt or foreign data falls back to defaults instead of crashing.
+ * Versioned local save. Corrupt or foreign data falls back safely to defaults.
  */
 export type Locale = 'en' | 'zh-CN'
-export type Quality = 'low' | 'medium' | 'high'
+export type Quality = 'low' | 'medium' | 'high' | 'ultra'
+export type CameraMode = 'chase' | 'low' | 'wide'
 
 export type ScoreEntry = { name: string; score: number; seconds: number; at: number }
 
@@ -17,9 +17,12 @@ export type SaveData = {
   sensitivity: number
   invertY: boolean
   quality: Quality
+  cameraMode: CameraMode
   reducedMotion: boolean
   tutorialDone: boolean
   playerName: string
+  bestDistance: number
+  bestSpeed: number
   leaderboard: ScoreEntry[]
 }
 
@@ -36,9 +39,12 @@ export function defaultSave(): SaveData {
     sensitivity: 1,
     invertY: false,
     quality: 'high',
+    cameraMode: 'chase',
     reducedMotion: false,
     tutorialDone: false,
     playerName: 'PLAYER',
+    bestDistance: 0,
+    bestSpeed: 0,
     leaderboard: [],
   }
 }
@@ -67,10 +73,13 @@ export function parseSave(raw: string | null): SaveData {
     muted: data.muted === true,
     sensitivity: typeof data.sensitivity === 'number' && data.sensitivity >= 0.2 && data.sensitivity <= 3 ? data.sensitivity : base.sensitivity,
     invertY: data.invertY === true,
-    quality: data.quality === 'low' || data.quality === 'medium' || data.quality === 'high' ? data.quality : base.quality,
+    quality: data.quality === 'low' || data.quality === 'medium' || data.quality === 'high' || data.quality === 'ultra' ? data.quality : base.quality,
+    cameraMode: data.cameraMode === 'chase' || data.cameraMode === 'low' || data.cameraMode === 'wide' ? data.cameraMode : base.cameraMode,
     reducedMotion: data.reducedMotion === true,
     tutorialDone: data.tutorialDone === true,
     playerName: typeof data.playerName === 'string' && data.playerName.trim() ? data.playerName.trim().slice(0, 16) : base.playerName,
+    bestDistance: typeof data.bestDistance === 'number' && Number.isFinite(data.bestDistance) && data.bestDistance >= 0 ? data.bestDistance : 0,
+    bestSpeed: typeof data.bestSpeed === 'number' && Number.isFinite(data.bestSpeed) && data.bestSpeed >= 0 ? data.bestSpeed : 0,
     leaderboard: board
       .filter((e): e is ScoreEntry => !!e && typeof e === 'object' && typeof (e as ScoreEntry).name === 'string' && Number.isFinite((e as ScoreEntry).score))
       .map(e => ({ name: e.name.slice(0, 16), score: Math.max(0, Math.floor(e.score)), seconds: Number.isFinite(e.seconds) ? e.seconds : 0, at: Number.isFinite(e.at) ? e.at : 0 }))
@@ -102,7 +111,7 @@ export class SaveStore {
     try {
       this.storage?.setItem(SAVE_KEY, JSON.stringify(this.data))
     } catch {
-      // Private browsing or quota: the game keeps working with in-memory settings.
+      // Private browsing or quota: keep running with in-memory settings.
     }
   }
 }
