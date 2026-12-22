@@ -312,29 +312,29 @@ button { font: inherit; color: inherit; cursor: pointer; }
 
 .hud-top-center {
   position: absolute;
-  top: calc(12px + var(--safe-t));
+  top: calc(6px + var(--safe-t));
   left: 50%;
   transform: translateX(-50%);
   pointer-events: none;
 }
 .hud-pill {
-  height: 32px;
-  padding: 0 14px;
+  height: 26px;
+  padding: 0 11px;
   border-radius: 999px;
   border: 1px solid var(--border-glass);
-  background: rgba(15, 20, 28, 0.56);
+  background: rgba(15, 20, 28, 0.58);
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  font-size: 13px;
+  gap: 8px;
+  font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
 }
 .hud-pill b { color: #ffffff; font-variant-numeric: tabular-nums; }
-.hud-pill-sep { width: 1px; height: 14px; background: rgba(255, 255, 255, 0.2); }
-.hud-dist { color: var(--text-dim); font-size: 12px; }
+.hud-pill-sep { width: 1px; height: 12px; background: rgba(255, 255, 255, 0.22); }
+.hud-dist { color: var(--text-dim); font-size: 11px; }
 
 .hud-top-right {
   position: absolute;

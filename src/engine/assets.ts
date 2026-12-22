@@ -56,7 +56,11 @@ export class Assets {
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping
         tex.repeat.set(repeatX ?? 1, repeatY ?? 1)
       }
-      tex.anisotropy = anisotropy
+      tex.generateMipmaps = true
+      tex.minFilter = THREE.LinearMipmapLinearFilter
+      tex.magFilter = THREE.LinearFilter
+      tex.anisotropy = Math.min(8, Math.max(1, anisotropy))
+      tex.needsUpdate = true
       return tex
     })
   }

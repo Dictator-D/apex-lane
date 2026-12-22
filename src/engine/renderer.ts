@@ -15,18 +15,18 @@ type Preset = {
 }
 
 export const QUALITY_PRESETS: Record<Quality, Preset> = {
-  low: { pixelRatio: 1, shadows: false, shadowMap: 512, bloom: false, bloomStrength: 0, antialias: false },
-  medium: { pixelRatio: 1.5, shadows: true, shadowMap: 1024, bloom: false, bloomStrength: 0, antialias: true },
-  high: { pixelRatio: 1.75, shadows: true, shadowMap: 1024, bloom: false, bloomStrength: 0, antialias: true },
-  ultra: { pixelRatio: 2.25, shadows: true, shadowMap: 2048, bloom: true, bloomStrength: 0.28, antialias: true },
+  low: { pixelRatio: 1.0, shadows: false, shadowMap: 512, bloom: false, bloomStrength: 0, antialias: false },
+  medium: { pixelRatio: 1.25, shadows: false, shadowMap: 512, bloom: false, bloomStrength: 0, antialias: true },
+  high: { pixelRatio: 1.5, shadows: false, shadowMap: 1024, bloom: false, bloomStrength: 0, antialias: true },
+  ultra: { pixelRatio: 1.5, shadows: true, shadowMap: 1024, bloom: true, bloomStrength: 0.22, antialias: true },
 }
 
-/** Pick a sharp starting quality; players can toggle High / Ultra inside Settings. */
+/** Pick a fast, crisp starting quality targeting 60 FPS on mobile GPUs; Ultra enables optional shadows + bloom. */
 export function suggestQuality(): Quality {
   const coarse = matchMedia('(pointer: coarse)').matches
   const cores = navigator.hardwareConcurrency ?? 4
-  if (coarse || cores <= 4) return 'high'
-  return 'ultra'
+  if (coarse || cores <= 4) return 'low'
+  return 'high'
 }
 
 /**

@@ -44,9 +44,8 @@ export class World {
   readonly brakeLightMat: THREE.MeshStandardMaterial
   readonly tailLightGlow: THREE.MeshBasicMaterial
   private readonly sun: THREE.DirectionalLight
-  private readonly heroStreetSpot: THREE.SpotLight
-  private readonly heroStreetPoint: THREE.PointLight
   private readonly scrollables: ScrollEntry[] = []
+  private readonly turnoffs: { side: -1 | 1; obj: THREE.Object3D; label: string }[] = []
   private readonly roadTextures: THREE.Texture[] = []
   private readonly concreteTextures: THREE.Texture[] = []
   private envRT?: THREE.WebGLRenderTarget
@@ -62,38 +61,22 @@ export class World {
     this.scene.background = new THREE.Color('#1d2534')
     this.scene.fog = new THREE.FogExp2('#272e3e', 0.0056)
 
-    // Warm sunset / cool twilight hemisphere fill
-    this.scene.add(new THREE.HemisphereLight('#ffb87a', '#1b263b', 0.72))
+    // Strictly 2 real-time lights for smooth 60 FPS mobile GPUs: 1 Hemisphere + 1 Directional Sun
+    this.scene.add(new THREE.HemisphereLight('#ffd2a6', '#22314d', 1.05))
 
-    // Low golden-hour directional sun casting crisp soft shadows across lanes
-    this.sun = new THREE.DirectionalLight('#ff9a4e', 2.05)
-    this.sun.position.set(-54, 24, -28)
+    this.sun = new THREE.DirectionalLight('#ffb06c', 2.25)
+    this.sun.position.set(-48, 32, 24)
     this.sun.castShadow = true
     this.sun.shadow.mapSize.set(1024, 1024)
-    this.sun.shadow.camera.left = -28
-    this.sun.shadow.camera.right = 28
-    this.sun.shadow.camera.top = 34
-    this.sun.shadow.camera.bottom = -20
+    this.sun.shadow.camera.left = -18
+    this.sun.shadow.camera.right = 18
+    this.sun.shadow.camera.top = 24
+    this.sun.shadow.camera.bottom = -14
     this.sun.shadow.camera.near = 2
-    this.sun.shadow.camera.far = 160
-    this.sun.shadow.bias = -0.0003
+    this.sun.shadow.camera.far = 120
+    this.sun.shadow.bias = -0.0004
     this.sun.shadow.normalBias = 0.02
     this.scene.add(this.sun, this.sun.target)
-
-    // Cool twilight opposite sky rim light to sculpt the rider's dark leather suit & visor
-    const rim = new THREE.DirectionalLight('#6ea8f0', 1.15)
-    rim.position.set(28, 22, 36)
-    this.scene.add(rim)
-
-    // Hero streetlight pool illuminating the idling bike in the Lobby & start of highway
-    this.heroStreetSpot = new THREE.SpotLight('#ffd08a', 48, 28, Math.PI * 0.36, 0.65, 1.35)
-    this.heroStreetSpot.position.set(-4.6, 7.3, -1.6)
-    this.heroStreetSpot.target.position.set(0, 0.3, 0.6)
-    this.scene.add(this.heroStreetSpot, this.heroStreetSpot.target)
-
-    this.heroStreetPoint = new THREE.PointLight('#ffca80', 6.5, 14, 1.55)
-    this.heroStreetPoint.position.set(-1.6, 2.5, 2.2)
-    this.scene.add(this.heroStreetPoint)
 
     // Base PBR materials upgraded in place when Poly Haven textures finish loading
     this.roadMat = new THREE.MeshStandardMaterial({
@@ -229,7 +212,13 @@ export class World {
       assets
         .gltf(assetUrl(spec.path))
         .then(gltf => {
-          const tpl = normalizeAsset(gltf.scene, { height: spec.height, envIntensity: 1.35, castShadow: false, receiveShadow: true })
+          const tpl = normalizeAsset(gltf.scene, {
+            height: spec.height,
+            envIntensity: 0.9,
+            castShadow: false,
+            receiveShadow: false,
+            anisotropy: this.maxAnisotropy,
+          })
           cityTemplates.set(spec.key, tpl)
         })
         .catch(err => {
@@ -272,9 +261,19 @@ export class World {
   }
 
   setLobbyLighting(isLobby: boolean): void {
-    this.heroStreetSpot.intensity = isLobby ? 44 : 18
-    this.heroStreetPoint.intensity = isLobby ? 5.6 : 1.8
     this.scene.backgroundBlurriness = isLobby ? 0.08 : 0.015
+  }
+
+  /** Returns active open urban side-street intersection near world z, if any. */
+  getTurnoffAt(bikeZ = 0.7): { side: -1 | 1; strength: number; label: string } | null {
+    for (const t of this.turnoffs) {
+      const dz = Math.abs(t.obj.position.z - bikeZ)
+      if (dz < 11.5) {
+        const strength = Math.max(0, 1 - dz / 11.5)
+        return { side: t.side, strength, label: t.label }
+      }
+    }
+    return null
   }
 
   setBrakeLight(braking: boolean): void {
@@ -450,12 +449,10 @@ export class World {
     for (const side of [-1, 1]) {
       const curb = new THREE.Mesh(curbGeo, this.concreteMat)
       curb.position.set(side * (ROAD_HALF_WIDTH + 0.23), 0.11, -145)
-      curb.receiveShadow = true
       this.scene.add(curb)
 
       const walk = new THREE.Mesh(walkGeo, this.concreteMat)
       walk.position.set(side * (ROAD_HALF_WIDTH + 28.46), 0.11, -145)
-      walk.receiveShadow = true
       this.scene.add(walk)
     }
 
@@ -482,15 +479,58 @@ export class World {
     propTemplates: Map<string, THREE.Object3D>,
   ): void {
     const rand = seeded(20261222)
+    // Open urban side-street intersections where guardrails & buildings open cleanly
+    const turnoffDefs: { side: -1 | 1; z: number; label: string }[] = [
+      { side: 1, z: -56, label: 'EAST AVE' },
+      { side: -1, z: -168, label: 'WEST BLVD' },
+    ]
+    const isNearTurnoff = (side: number, z: number, pad = 12) =>
+      turnoffDefs.some(t => t.side === side && Math.abs(t.z - z) < pad)
 
-    // 1. Continuous steel highway guardrails along both sides (seamless tiling, W-beam facing road!)
+    const crossRoadMat = new THREE.MeshStandardMaterial({
+      color: '#3c4149',
+      roughness: 0.85,
+      metalness: 0.04,
+      envMapIntensity: 0.4,
+    })
+    const crossGeo = new THREE.PlaneGeometry(46, 13.5)
+    const walkStripeGeo = new THREE.PlaneGeometry(0.9, 2.4)
+    for (const def of turnoffDefs) {
+      const group = new THREE.Group()
+      const road = new THREE.Mesh(crossGeo, crossRoadMat)
+      road.rotation.x = -Math.PI / 2
+      road.position.set(def.side * (ROAD_HALF_WIDTH + 22.8), 0.24, 0)
+      group.add(road)
+
+      for (let i = -2; i <= 2; i += 1) {
+        const stripe = new THREE.Mesh(walkStripeGeo, this.stripeMat)
+        stripe.rotation.x = -Math.PI / 2
+        stripe.position.set(def.side * (ROAD_HALF_WIDTH + 2.2), 0.255, i * 2.1)
+        group.add(stripe)
+      }
+
+      const arrowMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(3.2, 6.4),
+        new THREE.MeshBasicMaterial({ map: turnArrowTexture(def.side), transparent: true, depthWrite: false, opacity: 0.85 }),
+      )
+      arrowMesh.rotation.x = -Math.PI / 2
+      arrowMesh.position.set(def.side * 5.2, 0.03, 9.0)
+      group.add(arrowMesh)
+
+      group.position.set(0, 0, def.z)
+      this.addScrollable(group)
+      this.turnoffs.push({ side: def.side, obj: group, label: def.label })
+    }
+
+    // 1. Continuous steel highway guardrails (open cleanly at intersections)
     const railSrc = propTemplates.get('guardrail')
     if (railSrc) {
-      const railLeft = normalizeAsset(railSrc, { lengthZ: 11.8, envIntensity: 1.45, castShadow: false, receiveShadow: true, rotateY: Math.PI / 2 })
-      const railRight = normalizeAsset(railSrc, { lengthZ: 11.8, envIntensity: 1.45, castShadow: false, receiveShadow: true, rotateY: -Math.PI / 2 })
+      const railLeft = normalizeAsset(railSrc, { lengthZ: 11.8, envIntensity: 0.9, castShadow: false, receiveShadow: false, rotateY: Math.PI / 2, anisotropy: this.maxAnisotropy })
+      const railRight = normalizeAsset(railSrc, { lengthZ: 11.8, envIntensity: 0.9, castShadow: false, receiveShadow: false, rotateY: -Math.PI / 2, anisotropy: this.maxAnisotropy })
       for (const side of [-1, 1]) {
         const unit = side < 0 ? railLeft : railRight
         for (let z = WRAP_FRONT_Z; z < WRAP_BACK_Z; z += 11.25) {
+          if (isNearTurnoff(side, z, 11.5)) continue
           const seg = unit.clone(true)
           seg.scale.y = 0.22
           seg.position.set(side * 7.62, 0.2, z)
@@ -498,7 +538,6 @@ export class World {
         }
       }
     } else {
-      // Subtle steel fallback rail only if GLB failed
       for (const side of [-1, 1]) {
         const beam = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.65, 420), this.steelMat)
         beam.position.set(side * 7.62, 0.56, -145)
@@ -515,18 +554,16 @@ export class World {
       map: lampHaloTex,
       color: '#ffd28e',
       transparent: true,
-      opacity: 0.68,
+      opacity: 0.6,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     })
 
     if (lampSrc) {
-      // Raw arm reaches toward +Z, so on left (x<0) rotate +PI/2 (+X over road), on right rotate -PI/2 (-X over road)
-      const lampLeft = normalizeAsset(lampSrc, { height: 7.8, envIntensity: 1.35, castShadow: false, receiveShadow: true, rotateY: Math.PI / 2 })
-      const lampRight = normalizeAsset(lampSrc, { height: 7.8, envIntensity: 1.35, castShadow: false, receiveShadow: true, rotateY: -Math.PI / 2 })
+      const lampLeft = normalizeAsset(lampSrc, { height: 7.8, envIntensity: 0.8, castShadow: false, receiveShadow: false, rotateY: Math.PI / 2, anisotropy: this.maxAnisotropy })
+      const lampRight = normalizeAsset(lampSrc, { height: 7.8, envIntensity: 0.8, castShadow: false, receiveShadow: false, rotateY: -Math.PI / 2, anisotropy: this.maxAnisotropy })
       for (const side of [-1, 1]) {
-        // Place one hero streetlight right at z = -1.8 on left side to dramatically light the Lobby bike
-        for (let z = -231.8; z < WRAP_BACK_Z; z += 30) {
+        for (let z = -231.8; z < WRAP_BACK_Z; z += 36) {
           const group = new THREE.Group()
           const pole = (side < 0 ? lampLeft : lampRight).clone(true)
           group.add(pole)
@@ -537,7 +574,7 @@ export class World {
 
           const halo = new THREE.Sprite(lampHaloMat)
           halo.position.set(side < 0 ? 3.2 : -3.2, 7.22, 0)
-          halo.scale.set(4.2, 4.2, 1)
+          halo.scale.set(3.8, 3.8, 1)
           group.add(halo)
 
           group.position.set(side * 9.55, 0.22, z)
@@ -546,15 +583,16 @@ export class World {
       }
     }
 
-    // 3. Realistic urban trees (linden & elm) in concrete planter borders — ZERO cones!
+    // 3. Realistic urban trees (linden & elm) in concrete planters
     const treeTemplates: THREE.Object3D[] = []
-    if (propTemplates.has('linden')) treeTemplates.push(normalizeAsset(propTemplates.get('linden')!, { height: 8.2, envIntensity: 0.9, castShadow: false, receiveShadow: true }))
-    if (propTemplates.has('elm')) treeTemplates.push(normalizeAsset(propTemplates.get('elm')!, { height: 8.8, envIntensity: 0.9, castShadow: false, receiveShadow: true }))
+    if (propTemplates.has('linden')) treeTemplates.push(normalizeAsset(propTemplates.get('linden')!, { height: 8.2, envIntensity: 0.6, castShadow: false, receiveShadow: false, anisotropy: this.maxAnisotropy }))
+    if (propTemplates.has('elm')) treeTemplates.push(normalizeAsset(propTemplates.get('elm')!, { height: 8.8, envIntensity: 0.6, castShadow: false, receiveShadow: false, anisotropy: this.maxAnisotropy }))
     const planterGeo = new THREE.BoxGeometry(2.1, 0.34, 2.1)
     if (treeTemplates.length > 0) {
       for (const side of [-1, 1]) {
-        for (let i = 0; i < 8; i += 1) {
-          const z = -224 + i * 33.75
+        for (let i = 0; i < 6; i += 1) {
+          const z = -218 + i * 44
+          if (isNearTurnoff(side, z, 13)) continue
           const group = new THREE.Group()
           const planter = new THREE.Mesh(planterGeo, this.concreteMat)
           planter.position.y = 0.17
@@ -562,22 +600,22 @@ export class World {
 
           const tpl = treeTemplates[Math.floor(rand() * treeTemplates.length)]
           const tree = tpl.clone(true)
-          const sc = 0.85 + rand() * 0.28
+          const sc = 0.85 + rand() * 0.24
           tree.scale.multiplyScalar(sc)
           tree.rotation.y = rand() * Math.PI * 2
           tree.position.y = 0.26
           group.add(tree)
 
-          group.position.set(side * 10.6, 0.22, z + (rand() - 0.5) * 4)
+          group.position.set(side * 10.6, 0.22, z)
           this.addScrollable(group)
         }
       }
     }
 
-    // 4. Roadside digital billboards with crisp illuminated highway graphics
+    // 4. Roadside digital billboards
     const bbSrc = propTemplates.get('billboard')
     if (bbSrc) {
-      const bbTpl = normalizeAsset(bbSrc, { height: 11.2, envIntensity: 1.15, castShadow: false, receiveShadow: true })
+      const bbTpl = normalizeAsset(bbSrc, { height: 11.2, envIntensity: 0.8, castShadow: false, receiveShadow: false, anisotropy: this.maxAnisotropy })
       const adTitles = [
         { top: 'APEX MOTORSPORT', sub: 'TURBO SYNTHETIC 10W-50', bg: '#111827', accent: '#10b981' },
         { top: 'METRO EXPRESS', sub: 'DOWNTOWN EXIT 04 • 1.2 KM', bg: '#0f172a', accent: '#f59e0b' },
@@ -605,11 +643,11 @@ export class World {
     // 5. Concrete Jersey barriers guarding overpass zones
     const barrierSrc = propTemplates.get('barrier')
     if (barrierSrc) {
-      const barTpl = normalizeAsset(barrierSrc, { lengthZ: 3.1, envIntensity: 0.9, castShadow: true, receiveShadow: true, rotateY: Math.PI / 2 })
+      const barTpl = normalizeAsset(barrierSrc, { lengthZ: 3.1, envIntensity: 0.6, castShadow: false, receiveShadow: false, rotateY: Math.PI / 2, anisotropy: this.maxAnisotropy })
       barTpl.scale.y = 0.72
       for (const zBase of [-102, -236]) {
         for (const side of [-1, 1]) {
-          for (const dz of [-4.2, -1.0, 2.2]) {
+          for (const dz of [-3.2, 0.4]) {
             const b = barTpl.clone(true)
             b.position.set(side * 8.95, 0.22, zBase + dz)
             this.addScrollable(b)
@@ -618,52 +656,36 @@ export class World {
       }
     }
 
-    // 6. Dense modern city avenue buildings (inner row + outer skyline towers)
+    // 6. Modern city buildings (reduced draw calls + uniform scale so glass skyscraper UVs never stretch)
     const innerPool = CITY_MODEL_SPECS.map(s => cityTemplates.get(s.key)).filter((v): v is THREE.Object3D => Boolean(v))
     const tallPool = [cityTemplates.get('officeSky'), cityTemplates.get('glassSky'), cityTemplates.get('aptTower'), cityTemplates.get('glassOffice')].filter((v): v is THREE.Object3D => Boolean(v))
 
     if (innerPool.length > 0) {
       for (const side of [-1, 1]) {
-        for (let i = 0; i < 9; i += 1) {
-          const z = WRAP_FRONT_Z + 12 + i * 30
+        for (let i = 0; i < 8; i += 1) {
+          const z = WRAP_FRONT_Z + 16 + i * 33.5
+          if (isNearTurnoff(side, z, 15)) continue
           const tpl = innerPool[(i * 3 + (side > 0 ? 2 : 0)) % innerPool.length]
           const building = tpl.clone(true)
-          const sc = 0.92 + rand() * 0.24
+          const sc = 0.96 + rand() * 0.14
           building.scale.multiplyScalar(sc)
-          // Face building front toward the highway centerline
           building.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2
-          building.position.set(side * (21.5 + rand() * 3.5), 0.22, z)
+          building.position.set(side * (23.5 + rand() * 2.5), 0.22, z)
           this.addScrollable(building)
-
-          // Warm twilight window accent glow panel gently illuminating tall urban block fronts
-          if (i % 2 === 0) {
-            const glowPanel = new THREE.Mesh(
-              new THREE.PlaneGeometry(11.5, 16.0),
-              new THREE.MeshBasicMaterial({
-                map: illuminatedWindowsTexture(i + (side > 0 ? 7 : 0)),
-                transparent: true,
-                opacity: 0.42,
-                depthWrite: false,
-                blending: THREE.AdditiveBlending,
-              }),
-            )
-            glowPanel.position.set(side * 15.2, 11.5, z)
-            glowPanel.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2
-            this.addScrollable(glowPanel)
-          }
         }
       }
     }
 
     if (tallPool.length > 0) {
       for (const side of [-1, 1]) {
-        for (let i = 0; i < 5; i += 1) {
-          const z = WRAP_FRONT_Z + 22 + i * 54
+        for (let i = 0; i < 3; i += 1) {
+          const z = WRAP_FRONT_Z + 32 + i * 86
+          if (isNearTurnoff(side, z, 18)) continue
           const tpl = tallPool[(i + (side > 0 ? 1 : 0)) % tallPool.length]
           const tower = tpl.clone(true)
-          tower.scale.multiplyScalar(1.22 + rand() * 0.32)
+          tower.scale.multiplyScalar(1.18 + rand() * 0.14)
           tower.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2
-          tower.position.set(side * (42 + rand() * 6), 0.22, z)
+          tower.position.set(side * 44, 0.22, z)
           this.addScrollable(tower)
         }
       }
@@ -671,16 +693,16 @@ export class World {
   }
 
   private buildOverpasses(): void {
-    // Two architectural concrete highway overpasses with steel box girders and overhead highway signs
+    // Raised concrete highway overpasses so overhead gantry signs clear the top-center HUD timer pill
     const signs = [
       { left: 'APEX LANE', right: 'DOWNTOWN  EXIT 4', sub: 'EXPRESSWAY  •  120 KM/H' },
       { left: 'HARBOR BRIDGE', right: 'MIDTOWN  2.4 KM', sub: 'KEEP CLEAR • ALL LANES' },
     ]
     const deckGeo = new THREE.BoxGeometry(36, 1.35, 7.6)
     const railGeo = new THREE.BoxGeometry(36, 1.05, 0.38)
-    const pierGeo = new THREE.BoxGeometry(1.8, 8.2, 3.8)
+    const pierGeo = new THREE.BoxGeometry(1.8, 9.6, 3.8)
     const girderGeo = new THREE.BoxGeometry(36, 0.45, 0.55)
-    const signBoardGeo = new THREE.BoxGeometry(11.6, 2.55, 0.28)
+    const signBoardGeo = new THREE.BoxGeometry(11.6, 2.45, 0.28)
     const frameMat = new THREE.MeshStandardMaterial({ color: '#1b222c', roughness: 0.5, metalness: 0.7 })
 
     const overpassZs = [-102, -236]
@@ -688,50 +710,45 @@ export class World {
       const group = new THREE.Group()
 
       const deck = new THREE.Mesh(deckGeo, this.concreteMat)
-      deck.position.set(0, 7.85, 0)
-      deck.castShadow = true
-      deck.receiveShadow = true
+      deck.position.set(0, 9.25, 0)
       group.add(deck)
 
       for (const rz of [-3.65, 3.65]) {
         const parapet = new THREE.Mesh(railGeo, this.concreteMat)
-        parapet.position.set(0, 8.95, rz)
+        parapet.position.set(0, 10.35, rz)
         group.add(parapet)
       }
 
       for (const gz of [-2.2, 0, 2.2]) {
         const girder = new THREE.Mesh(girderGeo, this.steelMat)
-        girder.position.set(0, 7.02, gz)
+        girder.position.set(0, 8.42, gz)
         group.add(girder)
       }
 
       for (const side of [-1, 1]) {
         const pier = new THREE.Mesh(pierGeo, this.concreteMat)
-        pier.position.set(side * 10.6, 3.8, 0)
-        pier.castShadow = true
-        pier.receiveShadow = true
+        pier.position.set(side * 10.6, 4.5, 0)
         group.add(pier)
       }
 
-      // Crisp illuminated overhead highway gantry sign mounted to approaching face (+Z)
+      // Crisp illuminated overhead highway gantry sign raised above HUD pill line-of-sight
       const backing = new THREE.Mesh(signBoardGeo, frameMat)
-      backing.position.set(0, 9.15, 3.98)
+      backing.position.set(0, 10.75, 3.98)
       group.add(backing)
 
       const signFace = new THREE.Mesh(
-        new THREE.PlaneGeometry(11.2, 2.25),
+        new THREE.PlaneGeometry(11.2, 2.15),
         new THREE.MeshBasicMaterial({ map: highwaySignTexture(signs[idx % signs.length]) }),
       )
-      signFace.position.set(0, 9.15, 4.14)
+      signFace.position.set(0, 10.75, 4.14)
       group.add(signFace)
 
-      // Subtle under-bridge deck strips illuminating asphalt below
       const lightStrip = new THREE.Mesh(
         new THREE.PlaneGeometry(12, 0.25),
         new THREE.MeshBasicMaterial({ color: '#ffe0ad' }),
       )
       lightStrip.rotation.x = Math.PI / 2
-      lightStrip.position.set(0, 7.14, 0)
+      lightStrip.position.set(0, 8.54, 0)
       group.add(lightStrip)
 
       group.position.set(0, 0, z)
@@ -740,10 +757,10 @@ export class World {
   }
 }
 
-/** Scale and ground-align an imported GLB so its base touches y = 0 cleanly. */
+/** Scale and ground-align an imported GLB so its base touches y = 0 cleanly with crisp mipmaps & anisotropy. */
 function normalizeAsset(
   source: THREE.Object3D,
-  opts: { height?: number; lengthZ?: number; envIntensity?: number; castShadow?: boolean; receiveShadow?: boolean; rotateY?: number },
+  opts: { height?: number; lengthZ?: number; envIntensity?: number; castShadow?: boolean; receiveShadow?: boolean; rotateY?: number; anisotropy?: number },
 ): THREE.Object3D {
   const inner = source.clone(true)
   if (opts.rotateY) inner.rotation.y = opts.rotateY
@@ -758,16 +775,26 @@ function normalizeAsset(
 
   inner.scale.setScalar(scale)
   inner.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale)
+  const aniso = Math.min(8, Math.max(1, opts.anisotropy ?? 4))
   inner.traverse(obj => {
     const mesh = obj as THREE.Mesh
     if (!mesh.isMesh) return
     mesh.castShadow = opts.castShadow ?? false
-    mesh.receiveShadow = opts.receiveShadow ?? true
+    mesh.receiveShadow = opts.receiveShadow ?? false
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
     for (const mat of mats) {
       const std = mat as THREE.MeshStandardMaterial
-      if (std && 'envMapIntensity' in std && opts.envIntensity !== undefined) {
+      if (!std) continue
+      if ('envMapIntensity' in std && opts.envIntensity !== undefined) {
         std.envMapIntensity = opts.envIntensity
+      }
+      for (const tex of [std.map, std.normalMap, std.roughnessMap, std.metalnessMap, std.emissiveMap]) {
+        if (!tex) continue
+        tex.anisotropy = aniso
+        tex.generateMipmaps = true
+        tex.minFilter = THREE.LinearMipmapLinearFilter
+        tex.magFilter = THREE.LinearFilter
+        tex.needsUpdate = true
       }
     }
   })
@@ -902,24 +929,38 @@ function billboardTexture(spec: { top: string; sub: string; bg: string; accent: 
   return tex
 }
 
-function illuminatedWindowsTexture(seedVal: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas')
-  canvas.width = 128
-  canvas.height = 256
-  const ctx = canvas.getContext('2d')!
+function turnArrowTexture(side: -1 | 1): THREE.CanvasTexture {
+  const c = document.createElement('canvas')
+  c.width = 128
+  c.height = 256
+  const ctx = c.getContext('2d')!
   ctx.clearRect(0, 0, 128, 256)
-  const rand = seeded(seedVal * 997 + 13)
-  for (let y = 12; y < 248; y += 16) {
-    for (let x = 8; x < 120; x += 18) {
-      if (rand() < 0.42) {
-        const warm = rand() < 0.72
-        ctx.fillStyle = warm ? 'rgba(255, 214, 152, 0.72)' : 'rgba(182, 224, 255, 0.62)'
-        ctx.fillRect(x, y, 10, 7)
-      }
-    }
+  ctx.save()
+  if (side < 0) {
+    ctx.translate(128, 0)
+    ctx.scale(-1, 1)
   }
-  const tex = new THREE.CanvasTexture(canvas)
+  ctx.strokeStyle = 'rgba(52, 211, 153, 0.92)'
+  ctx.fillStyle = 'rgba(52, 211, 153, 0.92)'
+  ctx.lineWidth = 14
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  ctx.beginPath()
+  ctx.moveTo(46, 224)
+  ctx.lineTo(46, 124)
+  ctx.quadraticCurveTo(46, 86, 86, 86)
+  ctx.lineTo(96, 86)
+  ctx.stroke()
+  ctx.beginPath()
+  ctx.moveTo(84, 54)
+  ctx.lineTo(118, 86)
+  ctx.lineTo(84, 118)
+  ctx.closePath()
+  ctx.fill()
+  ctx.restore()
+  const tex = new THREE.CanvasTexture(c)
   tex.colorSpace = THREE.SRGBColorSpace
+  tex.anisotropy = 4
   return tex
 }
 

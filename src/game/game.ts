@@ -161,16 +161,24 @@ export class Game {
         rider.traverse(obj => {
           const mesh = obj as THREE.Mesh
           if (!mesh.isMesh) return
-          mesh.castShadow = true
-          mesh.receiveShadow = true
+          mesh.castShadow = false
+          mesh.receiveShadow = false
           const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
           for (const mat of mats) {
             const std = mat as THREE.MeshStandardMaterial
-            if (std && 'envMapIntensity' in std) std.envMapIntensity = 1.35
-            if (std && 'roughness' in std && std.roughness > 0.72) std.roughness = 0.62
+            if (!std) continue
+            if ('envMapIntensity' in std) std.envMapIntensity = 0.45
+            if ('roughness' in std) std.roughness = 0.86
+            if ('metalness' in std) std.metalness = 0.08
+            if (std.map) {
+              std.map.anisotropy = Math.min(8, this.renderer.maxAnisotropy)
+              std.map.needsUpdate = true
+            }
+            std.needsUpdate = true
           }
         })
-        // rider.glb is already authored directly in bike-local meters (+X forward, tires y = 0).
+        // rider.glb is authored in bike-local meters (+X forward, tires y = 0); slight Z tuck keeps boots/knees flush in rear view.
+        rider.scale.set(1.0, 0.99, 0.94)
         this.world.motorcycle.add(rider)
       })
       .catch(error => {
@@ -357,7 +365,14 @@ export class Game {
     const steerScale = THREE.MathUtils.clamp(this.input.sensitivity, 0.45, 2.2)
     const targetLateral = steerIntent * Math.min(10.8, (3.6 + this.speed * 0.036) * steerScale)
     this.lateralVelocity += (targetLateral - this.lateralVelocity) * Math.min(1, dt * 6.4)
-    this.x = THREE.MathUtils.clamp(this.x + this.lateralVelocity * dt, -CONFIG.bike.maxRoadX, CONFIG.bike.maxRoadX)
+
+    const turnoff = this.world.getTurnoffAt(0.7)
+    const minX = turnoff && turnoff.side < 0 ? -CONFIG.bike.maxRoadX - 3.6 * turnoff.strength : -CONFIG.bike.maxRoadX
+    const maxX = turnoff && turnoff.side > 0 ? CONFIG.bike.maxRoadX + 3.6 * turnoff.strength : CONFIG.bike.maxRoadX
+    const nextX = this.x + this.lateralVelocity * dt
+    if (nextX > maxX) this.x += (maxX - this.x) * Math.min(1, dt * 8)
+    else if (nextX < minX) this.x += (minX - this.x) * Math.min(1, dt * 8)
+    else this.x = nextX
     this.steer += (steerIntent - this.steer) * Math.min(1, dt * 8)
 
     this.run = tick(this.run, dt)
@@ -368,13 +383,14 @@ export class Game {
 
     this.world.updateRoad(dt, this.speed)
     this.spawnTimer -= dt
-    if (this.spawnTimer <= 0) {
+    if (this.spawnTimer <= 0 || this.traffic.length < 3) {
       this.spawnTraffic()
       this.spawnTimer = CONFIG.traffic.spawnIntervalMin + this.random() * CONFIG.traffic.spawnIntervalSpread
     }
     this.updateTraffic(dt)
 
-    if (Math.abs(this.x) > CONFIG.bike.railWarnX) this.offroadTime += dt
+    const inOpenSide = turnoff && Math.sign(this.x) === turnoff.side
+    if (!inOpenSide && Math.abs(this.x) > CONFIG.bike.railWarnX) this.offroadTime += dt
     else this.offroadTime = 0
     if (this.offroadTime > CONFIG.bike.offroadGraceSeconds) {
       this.offroadTime = 0
@@ -397,12 +413,10 @@ export class Game {
     const bike = this.world.motorcycle
     bike.position.x += (this.x - bike.position.x) * k
 
-    // Bike roll around local forward axis (+X when bike.rotation.y = Math.PI/2, so roll around X!).
-    // Wait: let's confirm! bike.rotation.order defaults to 'XYZ'; with rotation.y = Math.PI/2, local +X points to world -Z,
-    // so leaning LEFT/RIGHT tilts the bike around world Z (which corresponds to local Z in YXZ order!).
+    // With rotation.order = 'YXZ' and rotation.y = Math.PI/2, local +X points to world -Z (forward)
+    // and local +Z points to world +X (right). Positive rotation.x leans INTO right turns (+X)!
     bike.rotation.order = 'YXZ'
-    const targetRoll = -this.steer * (this.reducedMotion ? 0.14 : 0.34)
-    // With rotation.y = Math.PI/2, local +X is forward -> roll is rotation.x!
+    const targetRoll = this.steer * (this.reducedMotion ? 0.16 : 0.36)
     bike.rotation.y = Math.PI / 2
     bike.rotation.z = 0
     bike.rotation.x += (targetRoll - bike.rotation.x) * k
